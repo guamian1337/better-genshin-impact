@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using OpenCvSharp;
@@ -8,10 +7,14 @@ namespace Fischless.GameCapture.BitBlt;
 
 public class BitBltSession : IDisposable
 {
+    private const int MaxPooledBuffers = 8;
+    private const int BorrowTraceThreshold = 3;
+
     // 窗口句柄
     private readonly HWND _hWnd;
 
     private readonly object _lockObject = new();
+    private readonly object _poolLock = new();
 
     // 位图句柄
     private Gdi32.SafeHBITMAP _hBitmap;
@@ -34,8 +37,11 @@ public class BitBltSession : IDisposable
     // Bitmap buffer 大小
     private readonly int _bufferSize;
 
-    // Bitmap 内存池
-    private readonly ConcurrentStack<IntPtr> _bufferPool = [];
+    // Bitmap 内存池（受 _poolLock 保护，有容量上限且随会话销毁）
+    private readonly Stack<IntPtr> _bufferPool = new(MaxPooledBuffers);
+    private bool _poolDisposed;
+    private int _activeBorrowedCount;
+    private int _lateReturnCount;
 
     // 窗口原宽高
     public int Width { get; }
@@ -162,7 +168,7 @@ public class BitBltSession : IDisposable
             if (!success || !Gdi32.GdiFlush()) return null;
 
             // 新Mat
-            var buffer = AcquireBuffer();
+            var buffer = AcquireBuffer(out var activeCount);
             var step = Width * 3;
             if (_stride == step)
             {
@@ -175,23 +181,70 @@ public class BitBltSession : IDisposable
                     Buffer.MemoryCopy((void*)(_bitsPtr + _stride * i), (void*)(buffer + step * i), step, step);
                 }
             }
-            return BitBltMat.FromPixelData(this, Height, Width, MatType.CV_8UC3, buffer, step);
+            var borrowTrace = activeCount >= BorrowTraceThreshold ? new StackTrace(2, false) : null;
+            return BitBltMat.FromPixelData(this, Height, Width, MatType.CV_8UC3, buffer, step, borrowTrace);
         }
     }
 
-    private IntPtr AcquireBuffer()
+    private IntPtr AcquireBuffer(out int activeCount)
     {
-        if (!_bufferPool.TryPop(out var buffer))
+        lock (_poolLock)
         {
-            buffer = Marshal.AllocHGlobal(_bufferSize);
+            activeCount = ++_activeBorrowedCount;
+            if (!_poolDisposed && _bufferPool.TryPop(out var buffer))
+            {
+                return buffer;
+            }
         }
 
-        return buffer;
+        return Marshal.AllocHGlobal(_bufferSize);
     }
 
-    public void ReleaseBuffer(IntPtr buffer)
+    public void ReleaseBuffer(IntPtr buffer, StackTrace? borrowTrace = null)
     {
-        _bufferPool.Push(buffer);
+        if (buffer == IntPtr.Zero) return;
+
+        var lateReturn = false;
+        lock (_poolLock)
+        {
+            _activeBorrowedCount--;
+            if (!_poolDisposed && _bufferPool.Count < MaxPooledBuffers)
+            {
+                _bufferPool.Push(buffer);
+                return;
+            }
+            lateReturn = _poolDisposed;
+        }
+
+        if (lateReturn)
+        {
+            var count = Interlocked.Increment(ref _lateReturnCount);
+            var tid = Environment.CurrentManagedThreadId;
+            var tname = Thread.CurrentThread.Name;
+            var traceText = FormatBorrowTrace(borrowTrace);
+            CaptureLogger.Log($"[BitBlt] 会话已销毁后晚归还缓冲区并释放: count={count}, ptr=0x{buffer:X}, size={_bufferSize}, tid={tid}, thread={tname ?? "unnamed"}, borrowTrace={traceText}");
+        }
+
+        Marshal.FreeHGlobal(buffer);
+    }
+
+    private static string FormatBorrowTrace(StackTrace? trace)
+    {
+        if (trace == null) return "none";
+        var frames = trace.GetFrames();
+        if (frames.Length == 0) return "empty";
+
+        var parts = new List<string>(5);
+        foreach (var frame in frames)
+        {
+            var method = frame.GetMethod();
+            if (method == null) continue;
+            var typeName = method.DeclaringType?.Name;
+            parts.Add(string.IsNullOrEmpty(typeName) ? method.Name : $"{typeName}.{method.Name}");
+            if (parts.Count >= 5) break;
+        }
+
+        return parts.Count > 0 ? string.Join(" <- ", parts) : "empty";
     }
 
     /// <summary>
@@ -230,9 +283,23 @@ public class BitBltSession : IDisposable
 
         _bitsPtr = IntPtr.Zero;
 
-        foreach (var buffer in _bufferPool)
+        List<IntPtr>? toFree = null;
+        lock (_poolLock)
         {
-            Marshal.FreeHGlobal(buffer);
+            _poolDisposed = true;
+            if (_bufferPool.Count > 0)
+            {
+                toFree = [.. _bufferPool];
+                _bufferPool.Clear();
+            }
+        }
+
+        if (toFree != null)
+        {
+            foreach (var buffer in toFree)
+            {
+                Marshal.FreeHGlobal(buffer);
+            }
         }
     }
 }

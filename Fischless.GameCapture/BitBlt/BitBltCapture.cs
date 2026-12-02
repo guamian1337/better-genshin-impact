@@ -72,6 +72,7 @@ public class BitBltCapture : IGameCapture
             // 上次截图失败则重置会话，避免一直截图失败
             if (_session is not null && (_session.Invalid || _lastCaptureFailed))
             {
+                CaptureLogger.Log($"[BitBlt] 销毁旧会话并准备重建: invalid={_session.Invalid}, lastCaptureFailed={_lastCaptureFailed}");
                 _session.Dispose();
                 _session = null;
             }
@@ -80,8 +81,12 @@ public class BitBltCapture : IGameCapture
             {
                 //    Debug.Fail("Failed to get client rectangle");
                 // 窗口获取不到或者最小化
-                _session?.Dispose();
-                _session = null;
+                if (_session is not null)
+                {
+                    CaptureLogger.Log("[BitBlt] 窗口客户区无效或已最小化，销毁会话");
+                    _session.Dispose();
+                    _session = null;
+                }
                 _captureRect = null;
                 return;
             }
@@ -104,10 +109,13 @@ public class BitBltCapture : IGameCapture
                 }
 
                 // 窗口尺寸被改变，释放资源，然后重新创建会话
+                CaptureLogger.Log($"[BitBlt] 窗口尺寸变化 ({_session.Width}x{_session.Height} -> {width}x{height})，销毁旧会话");
                 _session.Dispose();
+                _session = null;
             }
 
             _session = new BitBltSession(_hWnd, width, height);
+            CaptureLogger.Log($"[BitBlt] 创建新会话: {width}x{height}");
         }
         catch (Exception e)
         {
@@ -205,6 +213,7 @@ public class BitBltCapture : IGameCapture
             _sizeCheckTimer.Stop();
             if (_session != null)
             {
+                CaptureLogger.Log("[BitBlt] Stop 停止捕获并销毁会话");
                 _session.Dispose();
                 _session = null;
             }

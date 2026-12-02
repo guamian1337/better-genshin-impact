@@ -114,6 +114,7 @@ public partial class App : Application
                     LogEventLevel.Information);
 
                 Log.Logger = loggerConfiguration.CreateLogger();
+                Fischless.GameCapture.CaptureLogger.LogHandler = msg => Log.Debug("{Message}", msg);
                 services.AddLogging(c => c.AddSerilog());
 
                 // 配置和日志已经就绪，在任何推理服务或会话初始化前选定原生运行库。
