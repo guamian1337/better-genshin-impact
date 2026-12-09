@@ -162,10 +162,24 @@ public class BitBltSession : IDisposable
     {
         lock (_lockObject)
         {
+            if (_poolDisposed || Invalid) return null;
+
             // 截图
             var success = Gdi32.BitBlt(_hdcDest, 0, 0, Width, Height,
                 _hdcSrc, 0, 0, Gdi32.RasterOperationMode.SRCCOPY);
-            if (!success || !Gdi32.GdiFlush()) return null;
+            if (!success)
+            {
+                var err = Marshal.GetLastWin32Error();
+                CaptureLogger.Log($"[BitBlt] Gdi32.BitBlt 返回 false: win32Error={err}");
+                return null;
+            }
+
+            if (!Gdi32.GdiFlush())
+            {
+                var err = Marshal.GetLastWin32Error();
+                CaptureLogger.Log($"[BitBlt] Gdi32.GdiFlush 返回 false: win32Error={err}");
+                return null;
+            }
 
             // 新Mat
             var buffer = AcquireBuffer(out var activeCount);

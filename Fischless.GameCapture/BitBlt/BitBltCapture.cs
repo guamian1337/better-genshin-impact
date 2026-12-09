@@ -7,6 +7,9 @@ namespace Fischless.GameCapture.BitBlt;
 
 public class BitBltCapture : IGameCapture
 {
+    private const int RebuildFailureThreshold = 5;
+    private const long RebuildCooldownMs = 500;
+
     public bool IsCapturing { get; private set; }
     private readonly Stopwatch _sizeCheckTimer = new();
     private readonly ReaderWriterLockSlim _lockSlim = new();
@@ -14,7 +17,8 @@ public class BitBltCapture : IGameCapture
     private BitBltSession? _session; // 需要加锁
     private RECT? _captureRect;
 
-    private volatile bool _lastCaptureFailed;
+    private int _consecutiveFailures;
+    private long _lastFailureRebuildTickMs;
 
     public void Dispose()
     {
@@ -43,6 +47,7 @@ public class BitBltCapture : IGameCapture
 
             _session?.Dispose();
             _session = null;
+            Interlocked.Exchange(ref _consecutiveFailures, 0);
             IsCapturing = true;
         }
         finally
@@ -69,15 +74,22 @@ public class BitBltCapture : IGameCapture
         try
         {
             // 窗口状态变化可能会导致会话失效
-            // 上次截图失败则重置会话，避免一直截图失败
-            if (_session is not null && (_session.Invalid || _lastCaptureFailed))
+            // 连续截图失败达到阈值时重置会话，避免偶发单帧失败频繁重建
+            var failures = Volatile.Read(ref _consecutiveFailures);
+            if (_session is not null && (_session.Invalid || failures >= RebuildFailureThreshold))
             {
-                CaptureLogger.Log($"[BitBlt] 销毁旧会话并准备重建: invalid={_session.Invalid}, lastCaptureFailed={_lastCaptureFailed}");
-                _session.Dispose();
-                _session = null;
+                var nowMs = Environment.TickCount64;
+                if (_session.Invalid || nowMs - _lastFailureRebuildTickMs >= RebuildCooldownMs)
+                {
+                    CaptureLogger.Log($"[BitBlt] 销毁旧会话并准备重建: invalid={_session.Invalid}, consecutiveFailures={failures}");
+                    _session.Dispose();
+                    _session = null;
+                    Interlocked.Exchange(ref _consecutiveFailures, 0);
+                    _lastFailureRebuildTickMs = nowMs;
+                }
             }
 
-            if (!User32.GetClientRect(_hWnd, out var clientRect) || clientRect == default)
+            if (User32.IsIconic(_hWnd) || !User32.GetClientRect(_hWnd, out var clientRect) || clientRect == default)
             {
                 //    Debug.Fail("Failed to get client rectangle");
                 // 窗口获取不到或者最小化
@@ -115,6 +127,7 @@ public class BitBltCapture : IGameCapture
             }
 
             _session = new BitBltSession(_hWnd, width, height);
+            Interlocked.Exchange(ref _consecutiveFailures, 0);
             CaptureLogger.Log($"[BitBlt] 创建新会话: {width}x{height}");
         }
         catch (Exception e)
@@ -134,7 +147,7 @@ public class BitBltCapture : IGameCapture
     /// <returns>截图</returns>
     private GameCaptureFrame? Capture(bool recursive)
     {
-        if (_hWnd == IntPtr.Zero)
+        if (_hWnd == IntPtr.Zero || User32.IsIconic(_hWnd))
         {
             return null;
         }
@@ -145,9 +158,8 @@ public class BitBltCapture : IGameCapture
         }
 
         // 不会经常调整窗口尺寸的，所以隔一段时间检查一次就行
-        // 上次如果截图失败的话忽略计时器，避免重复截图失败
-        // 递归标志也说明上次截图失败
-        if (_lastCaptureFailed || recursive || _sizeCheckTimer.ElapsedMilliseconds > 1000)
+        // 仅当连续失败达到阈值时才立即触发检查重建
+        if (Volatile.Read(ref _consecutiveFailures) >= RebuildFailureThreshold || _sizeCheckTimer.ElapsedMilliseconds > 1000)
         {
             _sizeCheckTimer.Reset();
             CheckSession();
@@ -163,14 +175,13 @@ public class BitBltCapture : IGameCapture
             if (result is not null)
             {
                 // 成功截图
-                _lastCaptureFailed = false;
+                Interlocked.Exchange(ref _consecutiveFailures, 0);
                 return result;
             }
             else
             {
-                if (_lastCaptureFailed) return result; // 这不是首次失败,不再进行尝试
-                _lastCaptureFailed = true; // 设置失败标志
-                if (recursive) return result; // 已设置递归标志，说明也不是首次失败
+                var failures = Interlocked.Increment(ref _consecutiveFailures);
+                if (recursive || failures > 1) return result; // 非首次失败直接返回，达到阈值后下次再重建
             }
         }
         finally
